@@ -1,0 +1,287 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # NiceGUI 4.2.0 is the Python web UI
+    # framework by Zauberzeug, packaged
+    # unmodified from the official Docker Hub
+    # image zauberzeug/nicegui:4.2.0
+    # (version-pinned for amd64 and arm64,
+    # verified from the Docker Hub API),
+    # not latest. Licence: MIT (upstream
+    # LICENSE bundled verbatim as
+    # upstream-LICENSE.txt). The NiceGUI
+    # name belongs to its upstream authors
+    # and is not used to endorse this
+    # package; this app is not affiliated
+    # with or endorsed by Zauberzeug GmbH.
+    # The package ships a bundled NAS
+    # dashboard (system info, disk use and
+    # notes) as main.py, generated into the
+    # app data folder on first start; the
+    # owner can edit that file to build
+    # their own interface, and deleting it
+    # restores the bundled dashboard.
+    image: zauberzeug/nicegui:4.2.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # The app data folder is mounted as
+    # /app, the image's own application
+    # directory (the upstream run pattern
+    # is -v $(pwd)/:/app/). All state lives
+    # there: main.py, notes.json, the
+    # storage secret and the NiceGUI
+    # session storage (.nicegui). Deleting
+    # the app data folder deletes the
+    # dashboard, the notes and the secret.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app
+    # Single published port: host 19084 to
+    # container 8080, the dashboard.
+    ports:
+      - "19084:8080"
+    # No credential is packaged. The
+    # storage secret is generated on first
+    # start (see entrypoint) and the
+    # dashboard has no sign-in: plain HTTP
+    # for a trusted LAN only.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - HOME=/app
+      - NICEGUI_STORAGE_PATH=/app/.nicegui
+    # The upstream entrypoint is replaced
+    # on purpose. It starts as root and
+    # drops privileges with setpriv
+    # --init-groups, which fails when the
+    # container already runs as uid 1000
+    # (setpriv: initgroups failed, tested
+    # on the host), so keeping it together
+    # with user 1000:1000 would make the
+    # container exit. Docker already runs
+    # the process as 1000:1000 here, so no
+    # privilege drop is needed. This script
+    # only prepares the app data folder:
+    # it generates the storage secret
+    # (32 random characters, mode 600) and
+    # the bundled main.py if they are
+    # missing, then starts NiceGUI.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        SECRET_FILE=/app/storage-secret.txt
+        if [ ! -f "$SECRET_FILE" ]; then
+          tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32 > "$SECRET_FILE"
+          chmod 600 "$SECRET_FILE"
+        fi
+        export STORAGE_SECRET="$(cat "$SECRET_FILE")"
+        if [ ! -f /app/main.py ]; then
+          cat > /app/main.py <<'PYEOF'
+        """NAS Dashboard - a small local dashboard served by NiceGUI.
+
+        Bundled with the TerraMaster TOS package for NiceGUI 4.2.0. This file is
+        generated into the app data folder (/app/main.py) on first start if it is
+        missing, so it survives restarts and can be edited by the NAS owner; delete
+        it from the app data folder to restore this bundled version.
+
+        Everything runs locally: no sign-in, no outbound connections, no telemetry.
+        Notes are stored as plain JSON in notes.json next to this file.
+        """
+
+        import json
+        import os
+        import platform
+        import shutil
+        import socket
+        import time
+        from pathlib import Path
+
+        import nicegui
+        from nicegui import ui
+
+        APP_DIR = Path('/app')
+        NOTES_FILE = APP_DIR / 'notes.json'
+        STARTED_AT = time.time()
+
+
+        def _read_proc(path):
+            try:
+                return Path(path).read_text()
+            except OSError:
+                return ''
+
+
+        def fmt_bytes(n):
+            for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+                if n < 1024:
+                    return f'{n:.1f} {unit}'
+                n /= 1024
+            return f'{n:.1f} PB'
+
+
+        def fmt_uptime(seconds):
+            seconds = int(seconds)
+            days, seconds = divmod(seconds, 86400)
+            hours, seconds = divmod(seconds, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            if days:
+                return f'{days}d {hours}h {minutes}m'
+            if hours:
+                return f'{hours}h {minutes}m {seconds}s'
+            return f'{minutes}m {seconds}s'
+
+
+        def system_info():
+            info = {
+                'hostname': socket.gethostname(),
+                'python': platform.python_version(),
+                'nicegui': nicegui.__version__,
+                'cpu_count': os.cpu_count() or 0,
+            }
+            uptime_text = _read_proc('/proc/uptime')
+            if uptime_text:
+                try:
+                    info['uptime'] = fmt_uptime(float(uptime_text.split()[0]))
+                except ValueError:
+                    info['uptime'] = fmt_uptime(time.time() - STARTED_AT)
+            else:
+                info['uptime'] = fmt_uptime(time.time() - STARTED_AT) + ' (app)'
+            try:
+                load1, load5, load15 = os.getloadavg()
+                info['load'] = f'{load1:.2f} / {load5:.2f} / {load15:.2f}'
+            except OSError:
+                info['load'] = 'unavailable'
+            meminfo = _read_proc('/proc/meminfo')
+            mem_total = mem_avail = None
+            for line in meminfo.splitlines():
+                if line.startswith('MemTotal:'):
+                    mem_total = int(line.split()[1]) * 1024
+                elif line.startswith('MemAvailable:'):
+                    mem_avail = int(line.split()[1]) * 1024
+            if mem_total:
+                used = mem_total - (mem_avail or 0)
+                info['memory'] = (used, mem_total)
+            else:
+                info['memory'] = None
+            info['disk_root'] = shutil.disk_usage('/')
+            info['disk_app'] = shutil.disk_usage('/app')
+            return info
+
+
+        def load_notes():
+            try:
+                data = json.loads(NOTES_FILE.read_text())
+                if isinstance(data, dict) and isinstance(data.get('text'), str):
+                    return data['text']
+            except (OSError, ValueError):
+                pass
+            return ''
+
+
+        def save_notes(text):
+            tmp = NOTES_FILE.with_suffix('.json.tmp')
+            tmp.write_text(json.dumps({'text': text, 'updated': time.time()},
+                                      ensure_ascii=False, indent=2))
+            os.replace(tmp, NOTES_FILE)
+
+
+        @ui.refreshable
+        def system_card():
+            info = system_info()
+            with ui.card().classes('w-full max-w-3xl'):
+                ui.label('System').classes('text-xl font-bold')
+                with ui.grid(columns=2).classes('w-full gap-x-6'):
+                    ui.label('Hostname').classes('font-medium')
+                    ui.label(info['hostname'])
+                    ui.label('NiceGUI / Python').classes('font-medium')
+                    ui.label(f"{info['nicegui']} / {info['python']}")
+                    ui.label('Uptime').classes('font-medium')
+                    ui.label(info['uptime'])
+                    ui.label('Load (1 / 5 / 15 min)').classes('font-medium')
+                    ui.label(info['load'])
+                    ui.label('CPU cores').classes('font-medium')
+                    ui.label(str(info['cpu_count']))
+                if info['memory']:
+                    used, total = info['memory']
+                    ui.label(f'Memory: {fmt_bytes(used)} used of {fmt_bytes(total)}')
+                    ui.linear_progress(value=used / total).classes('w-full')
+                for label, usage in (('Disk /', info['disk_root']),
+                                     ('Disk /app (app data)', info['disk_app'])):
+                    ui.label(f'{label}: {fmt_bytes(usage.used)} used of '
+                             f'{fmt_bytes(usage.total)} '
+                             f'({fmt_bytes(usage.free)} free)')
+                    ui.linear_progress(value=usage.used / usage.total).classes('w-full')
+
+
+        @ui.page('/')
+        def index():
+            ui.label('NAS Dashboard').classes('text-2xl font-bold')
+            ui.label('A small local dashboard running on your NAS. '
+                     'No sign-in, no cloud, nothing leaves this NAS.').classes('text-sm')
+            system_card()
+            ui.timer(30, system_card.refresh)
+            with ui.card().classes('w-full max-w-3xl'):
+                ui.label('Notes').classes('text-xl font-bold')
+                ui.label('Saved as notes.json in the app data folder. '
+                         'Edit the file directly if you prefer.').classes('text-sm')
+                notes = ui.textarea(value=load_notes()).props('rows=8').classes('w-full')
+                saved_label = ui.label('')
+
+                def on_save():
+                    save_notes(notes.value)
+                    saved_label.set_text(
+                        'Saved at ' + time.strftime('%Y-%m-%d %H:%M:%S'))
+                    ui.notify('Notes saved', type='positive')
+
+                ui.button('Save notes', on_click=on_save)
+            ui.label('Plain HTTP on your LAN only. Do not expose this port to the '
+                     'internet or through port forwarding. Built with NiceGUI 4.2.0 '
+                     '(MIT).').classes('text-xs')
+
+
+        if __name__ in {'__main__', '__mp_main__'}:
+            ui.run(host='0.0.0.0', port=8080, reload=False, show=False,
+                   title='NAS Dashboard',
+                   storage_secret=os.environ.get('STORAGE_SECRET') or None)
+        PYEOF
+        fi
+        mkdir -p /app/.nicegui
+        exec /opt/venv/bin/python /app/main.py
+    # Runs as the unprivileged user
+    # 1000:1000. The image's default user
+    # is root, but the process here is
+    # started directly as 1000 by Docker
+    # (see entrypoint), so no root
+    # exemption is needed. The app data
+    # folder is writable by this user.
+    user: "1000:1000"
+    # Healthcheck: the dashboard root page
+    # answers 200 once NiceGUI is up. The
+    # image has no curl or wget, so the
+    # probe uses the image's own Python
+    # (urllib) for a real HTTP request.
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/venv/bin/python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    # Third-party API disclosure: this
+    # package makes no outbound
+    # connections. NiceGUI serves its
+    # interface (HTML, JavaScript, CSS,
+    # fonts) from files bundled in the
+    # image; the dashboard reads system
+    # information and notes only from the
+    # local container and stores notes in
+    # the app data folder. No telemetry, no
+    # update check, no cloud service, and
+    # no data leaves the NAS. The app has
+    # no sign-in and is plain HTTP for a
+    # trusted LAN only.
+
+x-app-meta:
+  web:
+    port: 19084
+    protocol: http
